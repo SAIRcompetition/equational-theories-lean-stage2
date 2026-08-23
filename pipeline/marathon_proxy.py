@@ -45,6 +45,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from pipeline.proxy import load_config
+
 
 _TOKENS_FILE_NAME = "tokens_used.txt"
 # Pessimistic estimate when the upstream omits ``usage`` — keeps the meter
@@ -54,11 +56,12 @@ _CHARS_PER_TOKEN_FALLBACK = 4
 # Max body size we'll accept from the solver (4 MB). Larger requests are
 # rejected to prevent disk/CPU DoS via Content-Length spoofing.
 _MAX_REQUEST_BYTES = 4 * 1024 * 1024
-# Hard ceiling on per-call output tokens. Mirrors Solo's
-# ``llm.max_output_tokens`` reference value. The proxy clamps the
-# solver's requested ``max_tokens`` down to this; a solver cannot
-# unilaterally inflate the per-call reservation past this cap.
-_MAX_OUTPUT_TOKENS_PER_CALL = 65536
+# Hard ceiling on per-call output tokens: Solo's ``llm.max_output_tokens``,
+# read from config rather than restated, so tuning the knob moves both
+# tracks together. The proxy clamps the solver's requested ``max_tokens``
+# down to this; a solver cannot unilaterally inflate the per-call
+# reservation past this cap.
+_MAX_OUTPUT_TOKENS_PER_CALL = int(load_config()["llm"]["max_output_tokens"])
 
 
 def _prompt_chars_for_messages(messages: Any) -> int:
