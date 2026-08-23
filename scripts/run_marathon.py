@@ -31,14 +31,26 @@ sys.path.insert(0, str(REPO_ROOT))
 
 from pipeline.marathon_runner import run_marathon  # noqa: E402
 from pipeline.marathon_score import score_marathon  # noqa: E402
+from pipeline.proxy import load_config  # noqa: E402
 
 
 # Marathon's global budget is a flat `N * per-problem` allowance —
 # 5 minutes and 32768 tokens per problem, vs Solo's 60 minutes / 65536.
 # The gap is what makes triage load-bearing: the solver cannot afford a
 # Solo-depth attempt on every problem and must choose what to attempt.
-PER_PROBLEM_SECONDS = 300
-PER_PROBLEM_TOKENS = 32768
+# Sourced from pipeline/config.json rather than restated here: these are
+# contestant-facing numbers published in rules/evaluation.md and
+# docs/marathon_mode.md, and every other published budget already lives in
+# config. pipeline_marathon_budgets_come_from_config enforces the link.
+try:
+    _MARATHON_CONFIG = load_config()["marathon"]
+except KeyError:  # pragma: no cover - operator misconfiguration
+    raise RuntimeError(
+        "pipeline/config.json has no 'marathon' section; expected "
+        "per_problem_seconds and per_problem_tokens"
+    ) from None
+PER_PROBLEM_SECONDS = int(_MARATHON_CONFIG["per_problem_seconds"])
+PER_PROBLEM_TOKENS = int(_MARATHON_CONFIG["per_problem_tokens"])
 
 
 def _count_manifest_lines(path: Path) -> int:

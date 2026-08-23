@@ -45,10 +45,15 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 KILL_GRACE_SECONDS = 5.0
 
-# Mirror Solo's ``judge.max_solver_bytes`` (500 KB). A single-file solver
-# that exceeds this is rejected before launch — same contract as Solo,
-# same value (memory: project_stage2_budgets).
-SOLVER_MAX_BYTES = 500 * 1024
+# Mirror Solo's ``judge.max_solver_bytes``. A single-file solver that
+# exceeds this is rejected before launch — same contract as Solo, and now
+# literally the same number: this was ``500 * 1024`` (512000) while Solo
+# enforced config's 500000, so a solver sized between the two passed
+# Marathon intake and was rejected by Solo. Derive it, don't restate it.
+SOLVER_MAX_BYTES = int(
+    json.loads((REPO_ROOT / "pipeline" / "config.json").read_text(encoding="utf-8"))
+    ["judge"]["max_solver_bytes"]
+)
 
 # Bounded I/O caps. A hostile or buggy solver could otherwise OOM the
 # runner with stderr spam, fill the disk with answer-file noise, or

@@ -1757,6 +1757,146 @@ def run_pipeline_prompt_cases() -> list[dict[str, Any]]:
         "" if not diag_drift else "; ".join(diag_drift),
     )
 
+    # ── Marathon intake must enforce Solo's cap ────────────────────────
+    #
+    # rules/evaluation.md promises both tracks share "the same single-file
+    # solver.py contract (<= 500 KB)". Solo reads the cap from
+    # config.judge.max_solver_bytes; Marathon must agree, or a solver sized
+    # between the two limits passes one track's intake and fails the other.
+    from pipeline import marathon_runner as _marathon
+
+    cap_bytes = load_config()["judge"]["max_solver_bytes"]
+    with tempfile.TemporaryDirectory() as tmp_sub:
+        sub_dir = Path(tmp_sub) / "submission"
+        sub_dir.mkdir()
+        (sub_dir / "solver.py").write_bytes(b"#" * (cap_bytes + 1))
+        marathon_verdict = _marathon._validate_solver_layout(sub_dir)
+    _record(
+        "pipeline_marathon_solver_cap_matches_solo",
+        marathon_verdict is not None,
+        "" if marathon_verdict is not None else (
+            f"Marathon accepted a {cap_bytes + 1}-byte solver that Solo rejects "
+            f"(config.judge.max_solver_bytes={cap_bytes})"
+        ),
+    )
+
+    # ── mode docs + marathon budgets must agree with their sources ─────
+    #
+    # pipeline_rules_match_config guards rules/evaluation.md only. The two
+    # docs/*_mode.md files restate the same budget numbers, and Marathon's
+    # per-problem allowance lives in scripts/run_marathon.py rather than
+    # config.json — so the `N x 300 s` / `N x 32768` figures published in
+    # the rules had no mechanical link to the code that produces them.
+    def _degroup(text: str) -> str:
+        return re.sub(r"(?<=[0-9])[ \u00a0\u202f](?=[0-9])", "", text)
+
+    budget_cfg = load_config()
+    judge_b, llm_b = budget_cfg["judge"], budget_cfg["llm"]
+    marathon_spec = importlib.util.spec_from_file_location(
+        "_run_marathon", ROOT / "scripts" / "run_marathon.py"
+    )
+    marathon_mod = importlib.util.module_from_spec(marathon_spec)
+    try:
+        marathon_spec.loader.exec_module(marathon_mod)
+        marathon_load_error = ""
+    except Exception as exc:  # noqa: BLE001
+        marathon_load_error = f"{type(exc).__name__}: {exc}"
+    if marathon_load_error:
+        for name in ("pipeline_mode_docs_match_budgets",
+                     "pipeline_marathon_budgets_come_from_config"):
+            _record(name, False, f"scripts/run_marathon.py failed to load — {marathon_load_error}")
+        return results
+    per_s = marathon_mod.PER_PROBLEM_SECONDS
+    per_t = marathon_mod.PER_PROBLEM_TOKENS
+
+    def _num(n: int) -> str:
+        return rf"(?<![0-9]){n}(?![0-9])"
+
+    doc_expectations: dict[str, dict[str, str]] = {
+        "docs/solo_mode.md": {
+            "solver.timeout_seconds": _num(budget_cfg["solver"]["timeout_seconds"]),
+            "llm.max_output_tokens": _num(llm_b["max_output_tokens"]),
+            "judge.max_code_length (bytes)": _num(judge_b["max_code_length"]),
+            "judge.max_false_cert_bytes (bytes)": _num(judge_b["max_false_cert_bytes"]),
+            "judge.max_solver_bytes (KB)": re.escape(f"{judge_b['max_solver_bytes'] // 1000} KB"),
+        },
+        "docs/marathon_mode.md": {
+            "PER_PROBLEM_SECONDS": rf"N\s*[x\u00d7]\s*{per_s}(?![0-9])",
+            "PER_PROBLEM_TOKENS": rf"N\s*[x\u00d7]\s*{per_t}(?![0-9])",
+            "wall-clock at N=100": _num(per_s * 100),
+            "tokens at N=100": _num(per_t * 100),
+            "judge.max_solver_bytes (KB)": re.escape(f"{judge_b['max_solver_bytes'] // 1000} KB"),
+        },
+        "rules/evaluation.md": {
+            "PER_PROBLEM_SECONDS": rf"N\s*[x\u00d7]\s*{per_s}\s*s",
+            "PER_PROBLEM_TOKENS": rf"N\s*[x\u00d7]\s*{per_t}(?![0-9])",
+        },
+    }
+    budget_drift: list[str] = []
+    for rel, wanted in doc_expectations.items():
+        text = _degroup((ROOT / rel).read_text(encoding="utf-8"))
+        budget_drift += [
+            f"{rel}: {key} not reflected (want /{pat}/)"
+            for key, pat in wanted.items()
+            if not re.search(pat, text)
+        ]
+    _record(
+        "pipeline_mode_docs_match_budgets",
+        not budget_drift,
+        "" if not budget_drift else "; ".join(budget_drift),
+    )
+
+    # ── marathon budgets belong in config, like every other one ────────
+    #
+    # PER_PROBLEM_SECONDS / PER_PROBLEM_TOKENS are the source of truth for
+    # budgets the rules publish, but they lived in scripts/run_marathon.py
+    # while every other contestant-facing number lives in config.json.
+    # config is now authoritative and the script derives from it.
+    marathon_budget_cfg = load_config().get("marathon", {})
+    budget_link_drift: list[str] = []
+    for cfg_key, attr in (("per_problem_seconds", "PER_PROBLEM_SECONDS"),
+                          ("per_problem_tokens", "PER_PROBLEM_TOKENS")):
+        want = marathon_budget_cfg.get(cfg_key)
+        got = getattr(marathon_mod, attr, None)
+        if want is None:
+            budget_link_drift.append(f"config.marathon.{cfg_key} is missing")
+        elif want != got:
+            budget_link_drift.append(
+                f"run_marathon.{attr}={got!r} but config.marathon.{cfg_key}={want!r}"
+            )
+    _record(
+        "pipeline_marathon_budgets_come_from_config",
+        not budget_link_drift,
+        "" if not budget_link_drift else "; ".join(budget_link_drift),
+    )
+
+    # ── marathon's per-call token ceiling must follow config ───────────
+    #
+    # _MAX_OUTPUT_TOKENS_PER_CALL restated 65536 under a comment claiming it
+    # "mirrors Solo's llm.max_output_tokens", which Solo reads from config.
+    # The values agree today, so equality proves nothing: reload the module
+    # against a patched config and require the ceiling to follow it.
+    from pipeline import marathon_proxy as _mproxy
+
+    probe_cfg = json.loads(json.dumps(load_config()))
+    probe_tokens = 4096
+    probe_cfg["llm"]["max_output_tokens"] = probe_tokens
+    try:
+        with patch("pipeline.proxy.load_config", return_value=probe_cfg):
+            followed = importlib.reload(_mproxy)._MAX_OUTPUT_TOKENS_PER_CALL
+    except Exception as exc:  # noqa: BLE001
+        followed = f"reload raised {type(exc).__name__}: {exc}"
+    finally:
+        importlib.reload(_mproxy)
+    _record(
+        "pipeline_marathon_token_ceiling_follows_config",
+        followed == probe_tokens,
+        "" if followed == probe_tokens else (
+            f"ceiling stayed {followed!r} when llm.max_output_tokens was "
+            f"{probe_tokens} — the value is restated, not derived"
+        ),
+    )
+
     return results
 
 

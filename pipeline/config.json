@@ -16,6 +16,10 @@
     "max_false_cert_bytes": 20000,
     "max_solver_bytes": 500000
   },
+  "marathon": {
+    "per_problem_seconds": 300,
+    "per_problem_tokens": 32768
+  },
   "llm": {
     "model": "openai/gpt-oss-120b",
     "provider": "deepinfra/bf16",
